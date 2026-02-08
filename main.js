@@ -315,7 +315,7 @@ function ensureGameRound() {
   }
 }
 
-–// Host loop to manage shots and revive handling
+// Host loop to manage shots and revive handling
 function startHostLoop() {
   // Handle revive requests
   room.subscribePresenceUpdateRequests((updateRequest, fromClientId) => {
