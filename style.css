@@ -26,3 +26,68 @@ body {
   display: block;
   touch-action: none;
 }
+
+#menu {
+  position: fixed;
+  inset: 0;
+  background: radial-gradient(circle at top, #222 0, #111 55%, #000 100%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 10;
+}
+
+.menu-panel {
+  background: rgba(10, 10, 10, 0.9);
+  border-radius: 18px;
+  padding: 24px 20px;
+  max-width: 320px;
+  width: 80vw;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.7);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.menu-title {
+  font-size: 22px;
+  font-weight: 600;
+  color: #f5f5f5;
+  text-align: center;
+  letter-spacing: 0.04em;
+}
+
+.menu-buttons {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.menu-button {
+  appearance: none;
+  border: none;
+  border-radius: 999px;
+  padding: 12px 16px;
+  font-size: 16px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  cursor: pointer;
+  background: #f94144;
+  color: #111;
+  box-shadow: 0 8px 18px rgba(249, 65, 68, 0.35);
+  transition: transform 0.12s ease-out, box-shadow 0.12s ease-out,
+    background 0.12s ease-out, opacity 0.12s ease-out;
+}
+
+.menu-button:nth-child(2) {
+  background: #06d6a0;
+  box-shadow: 0 8px 18px rgba(6, 214, 160, 0.35);
+}
+
+.menu-button:active {
+  transform: translateY(1px) scale(0.98);
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.5);
+  opacity: 0.9;
+}

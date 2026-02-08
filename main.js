@@ -1,7 +1,7 @@
 // Multiplayer Russian Roulette (max 8 players, 15s rounds)
 
 const MAX_PLAYERS = 8;
-const ROUND_DURATION_MS = 15000;
+const ROUND_DURATION_MS = 10 * 60 * 1000; // 10 minutes
 const SHOT_INTERVAL_MS = 1500;
 const BARREL_SIZE = 14;
 
@@ -12,6 +12,7 @@ let room = null;
 
 // Local state
 let isHost = false;
+let isBotsMode = false;
 let lastFrameTime = performance.now();
 let spinAngle = 0;
 
@@ -43,7 +44,148 @@ function randomColor() {
   return palette[Math.floor(Math.random() * palette.length)];
 }
 
+// Local-only room implementation for Bots mode
+class LocalRoom {
+  constructor() {
+    this.presence = {};
+    this.roomState = { players: {}, game: {} };
+    this.peers = {};
+    this.clientId = "p0";
+
+    this._presenceSubs = [];
+    this._roomSubs = [];
+    this._reqSubs = [];
+    this.onmessage = () => {};
+  }
+
+  async initialize() {
+    // no-op for local
+  }
+
+  updatePresence(update) {
+    const prev = this.presence[this.clientId] || {};
+    this.presence[this.clientId] = { ...prev, ...update };
+    this._presenceSubs.forEach((cb) => cb(this.presence));
+  }
+
+  updateRoomState(partial) {
+    const merged = { ...this.roomState, ...partial };
+
+    if (partial.players) {
+      merged.players = {
+        ...(this.roomState.players || {}),
+        ...(partial.players || {}),
+      };
+    }
+
+    if (partial.game) {
+      merged.game = {
+        ...(this.roomState.game || {}),
+        ...(partial.game || {}),
+      };
+    }
+
+    this.roomState = merged;
+    this._roomSubs.forEach((cb) => cb(this.roomState));
+  }
+
+  requestPresenceUpdate(clientId, update) {
+    const current = this.presence[clientId] || {};
+    if (update.type === "kill") {
+      this.presence[clientId] = { ...current, alive: false };
+    } else if (update.type === "revive") {
+      this.presence[clientId] = { ...current, alive: true, joined: true };
+    }
+    this._presenceSubs.forEach((cb) => cb(this.presence));
+    this._reqSubs.forEach((cb) => cb(update, clientId));
+  }
+
+  subscribePresence(callback) {
+    this._presenceSubs.push(callback);
+    return () => {
+      this._presenceSubs = this._presenceSubs.filter((c) => c !== callback);
+    };
+  }
+
+  subscribeRoomState(callback) {
+    this._roomSubs.push(callback);
+    return () => {
+      this._roomSubs = this._roomSubs.filter((c) => c !== callback);
+    };
+  }
+
+  subscribePresenceUpdateRequests(callback) {
+    this._reqSubs.push(callback);
+    return () => {
+      this._reqSubs = this._reqSubs.filter((c) => c !== callback);
+    };
+  }
+
+  send(_event) {
+    // no-op in local mode
+  }
+}
+
+function initBotsGame() {
+  isBotsMode = true;
+  room = new LocalRoom();
+  isHost = true;
+
+  // Create "you" + bots
+  const players = {};
+  const presences = {};
+  const peers = {};
+
+  for (let i = 0; i < MAX_PLAYERS; i++) {
+    const id = `p${i}`;
+    players[id] = { seatIndex: i };
+    presences[id] = {
+      color: randomColor(),
+      alive: true,
+      joined: true,
+    };
+    peers[id] = {
+      username: i === 0 ? "You" : `Bot ${i}`,
+      avatarUrl: "",
+    };
+  }
+
+  room.clientId = "p0";
+  room.roomState.players = players;
+  room.presence = presences;
+  room.peers = peers;
+
+  // Start game loop & rendering
+  ensureGameRound();
+  startHostLoop();
+  startRenderLoop();
+}
+
+function setupMenu() {
+  const menuEl = document.getElementById("menu");
+  const btnMulti = document.getElementById("btn-multiplayer");
+  const btnBots = document.getElementById("btn-bots");
+
+  if (!menuEl || !btnMulti || !btnBots) return;
+
+  btnMulti.addEventListener("click", async () => {
+    menuEl.style.display = "none";
+    isBotsMode = false;
+    try {
+      await initMultiplayer();
+    } catch (e) {
+      console.error("Failed to init multiplayer", e);
+    }
+  });
+
+  btnBots.addEventListener("click", () => {
+    menuEl.style.display = "none";
+    initBotsGame();
+  });
+}
+
 async function initMultiplayer() {
+  isBotsMode = false;
   room = new WebsimSocket();
   await room.initialize();
 
@@ -106,7 +248,7 @@ async function initMultiplayer() {
 }
 
 function joinGameIfPossible() {
-  if (!room) return;
+  if (!room || isBotsMode) return;
   const players = room.roomState.players || {};
 
   // Already registered?
@@ -474,6 +616,4 @@ function startRenderLoop() {
   requestAnimationFrame(loop);
 }
 
-initMultiplayer().catch((err) => {
-  console.error("Failed to init game", err);
-});
+setupMenu();
