@@ -1,0 +1,479 @@
+// Multiplayer Russian Roulette (max 8 players, 15s rounds)
+
+const MAX_PLAYERS = 8;
+const ROUND_DURATION_MS = 15000;
+const SHOT_INTERVAL_MS = 1500;
+const BARREL_SIZE = 14;
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+let room = null;
+
+// Local state
+let isHost = false;
+let lastFrameTime = performance.now();
+let spinAngle = 0;
+
+// Resize to fit viewport
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  canvas.width = rect.width * dpr;
+  canvas.height = rect.height * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+window.addEventListener("resize", resize);
+resize();
+
+function randomColor() {
+  const palette = [
+    "#f94144",
+    "#f3722c",
+    "#f9c74f",
+    "#90be6d",
+    "#43aa8b",
+    "#577590",
+    "#ffd166",
+    "#ef476f",
+    "#06d6a0",
+    "#118ab2",
+  ];
+  return palette[Math.floor(Math.random() * palette.length)];
+}
+
+async function initMultiplayer() {
+  room = new WebsimSocket();
+  await room.initialize();
+
+  // Decide host (first to set hostId)
+  if (!room.roomState.gameHostId) {
+    room.updateRoomState({ gameHostId: room.clientId });
+  }
+  isHost = room.roomState.gameHostId === room.clientId;
+
+  // Ensure player registration in roomState
+  joinGameIfPossible();
+
+  // Setup presence for this client
+  const myPresence = room.presence[room.clientId] || {};
+  room.updatePresence({
+    ...myPresence,
+    color: myPresence.color || randomColor(),
+    alive: myPresence.alive !== false,
+  });
+
+  room.subscribePresence(() => {
+    // nothing heavy; rendering reads presence directly
+  });
+
+  room.subscribeRoomState(() => {
+    // If hostId missing (host left), elect new host
+    if (!room.roomState.gameHostId || !room.peers[room.roomState.gameHostId]) {
+      const peerIds = Object.keys(room.peers).sort();
+      const newHostId = peerIds[0];
+      room.updateRoomState({ gameHostId: newHostId });
+      isHost = newHostId === room.clientId;
+    } else {
+      isHost = room.roomState.gameHostId === room.clientId;
+    }
+
+    // Ensure we're in the players list if possible
+    joinGameIfPossible();
+  });
+
+  room.subscribePresenceUpdateRequests((updateRequest, fromClientId) => {
+    const myPresence = room.presence[room.clientId] || {};
+    if (updateRequest.type === "kill" && updateRequest.targetId === room.clientId) {
+      room.updatePresence({
+        ...myPresence,
+        alive: false,
+      });
+    }
+  });
+
+  room.onmessage = (event) => {
+    // Could react to future custom events if needed
+  };
+
+  if (isHost) {
+    ensureGameRound();
+    startHostLoop();
+  }
+
+  startRenderLoop();
+}
+
+function joinGameIfPossible() {
+  if (!room) return;
+  const players = room.roomState.players || {};
+
+  // Already registered?
+  if (players[room.clientId]) return;
+
+  const occupiedSeats = new Set(
+    Object.values(players)
+      .map((p) => p.seatIndex)
+      .filter((i) => typeof i === "number")
+  );
+
+  // Find first free seat
+  let freeSeat = null;
+  for (let i = 0; i < MAX_PLAYERS; i++) {
+    if (!occupiedSeats.has(i)) {
+      freeSeat = i;
+      break;
+    }
+  }
+  if (freeSeat === null) {
+    // No slot; spectate only
+    return;
+  }
+
+  room.updateRoomState({
+    players: {
+      ...(room.roomState.players || {}),
+      [room.clientId]: {
+        seatIndex: freeSeat,
+      },
+    },
+  });
+
+  const myPresence = room.presence[room.clientId] || {};
+  room.updatePresence({
+    ...myPresence,
+    joined: true,
+  });
+}
+
+function ensureGameRound() {
+  const game = room.roomState.game || {};
+  if (!game.roundStartedAt || Date.now() - game.roundStartedAt > ROUND_DURATION_MS) {
+    // Start / restart round
+    room.updateRoomState({
+      game: {
+        roundStartedAt: Date.now(),
+        shotIndex: 0,
+        barrelBullets: 1,
+        lastShotAt: Date.now(),
+        lastResult: null, // {targetId, hit: bool}
+        currentTargetId: null,
+      },
+    });
+
+    // Reset everyone to alive
+    const presences = room.presence;
+    Object.keys(presences).forEach((id) => {
+      if (presences[id].joined) {
+        room.requestPresenceUpdate(id, { type: "revive" });
+      }
+    });
+  }
+}
+
+// Host loop to manage shots and revive handling
+function startHostLoop() {
+  // Handle revive requests
+  room.subscribePresenceUpdateRequests((updateRequest, fromClientId) => {
+    if (!isHost) return;
+    if (updateRequest.type === "revive") {
+      const p = room.presence[fromClientId] || {};
+      room.updatePresence({
+        ...p,
+        alive: true,
+      });
+    }
+  });
+
+  const hostTick = () => {
+    if (!isHost || !room) return;
+
+    const game = room.roomState.game;
+    if (!game) {
+      ensureGameRound();
+      return;
+    }
+
+    const now = Date.now();
+    const elapsed = now - game.roundStartedAt;
+    if (elapsed > ROUND_DURATION_MS) {
+      // Round over; keep state, no more shots
+      setTimeout(hostTick, 200);
+      return;
+    }
+
+    if (now - game.lastShotAt >= SHOT_INTERVAL_MS) {
+      performShot();
+    }
+
+    setTimeout(hostTick, 200);
+  };
+
+  hostTick();
+}
+
+function performShot() {
+  const game = room.roomState.game || {};
+  const players = room.roomState.players || {};
+  const presences = room.presence || {};
+
+  const alivePlayerIds = Object.keys(players).filter((id) => {
+    const p = presences[id];
+    return p && p.joined && p.alive !== false;
+  });
+
+  if (alivePlayerIds.length === 0) {
+    // Nothing to do
+    room.updateRoomState({
+      game: {
+        ...game,
+        lastShotAt: Date.now(),
+        currentTargetId: null,
+        lastResult: null,
+      },
+    });
+    return;
+  }
+
+  const targetId =
+    alivePlayerIds[Math.floor(Math.random() * alivePlayerIds.length)];
+
+  // Determine if gun fires a bullet
+  let barrelBullets = game.barrelBullets || 1;
+  barrelBullets = Math.min(barrelBullets, BARREL_SIZE);
+  const chance = barrelBullets / BARREL_SIZE;
+  const hit = Math.random() < chance;
+
+  if (hit) {
+    room.requestPresenceUpdate(targetId, {
+      type: "kill",
+      targetId,
+    });
+  }
+
+  room.updateRoomState({
+    game: {
+      roundStartedAt: game.roundStartedAt,
+      shotIndex: (game.shotIndex || 0) + 1,
+      barrelBullets: Math.min(barrelBullets + 1, BARREL_SIZE),
+      lastShotAt: Date.now(),
+      currentTargetId: targetId,
+      lastResult: {
+        targetId,
+        hit,
+      },
+    },
+  });
+}
+
+// Rendering
+
+function draw() {
+  if (!room) return;
+
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  ctx.clearRect(0, 0, w, h);
+
+  const cx = w / 2;
+  const cy = h / 2;
+  const tableRadius = Math.min(w, h) * 0.35;
+  const playerRadius = Math.min(w, h) * 0.06;
+
+  // Table
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.fillStyle = "#2b4a2b";
+  ctx.beginPath();
+  ctx.arc(0, 0, tableRadius, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = "#304b30";
+  ctx.lineWidth = 10;
+  ctx.stroke();
+
+  // Players
+  const players = room.roomState.players || {};
+  const presences = room.presence || {};
+  const peers = room.peers || {};
+
+  const seatEntries = Object.entries(players).sort(
+    (a, b) => a[1].seatIndex - b[1].seatIndex
+  );
+
+  const totalSeats = Math.max(seatEntries.length, MAX_PLAYERS);
+  const angleStep = (Math.PI * 2) / totalSeats;
+  const radiusFromCenter = tableRadius * 0.9;
+
+  const positions = {}; // cache for gun aiming
+
+  seatEntries.forEach(([clientId, info], index) => {
+    const seatIndex = info.seatIndex;
+    const angle = -Math.PI / 2 + angleStep * seatIndex;
+
+    const x = Math.cos(angle) * radiusFromCenter;
+    const y = Math.sin(angle) * radiusFromCenter;
+    positions[clientId] = { x, y, angle };
+
+    const presence = presences[clientId] || {};
+    const color = presence.color || "#888";
+    const alive = presence.alive !== false;
+
+    ctx.save();
+    ctx.translate(x, y);
+
+    // Circle
+    ctx.beginPath();
+    ctx.arc(0, 0, playerRadius, 0, Math.PI * 2);
+    ctx.fillStyle = alive ? color : "#222";
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = alive ? "#111" : "#555";
+    ctx.stroke();
+
+    // Name
+    const peer = peers[clientId] || {};
+    const label = peer.username || "Player";
+    ctx.font = `${Math.round(playerRadius * 0.7)}px system-ui, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    ctx.fillStyle = "#eee";
+    ctx.save();
+    ctx.translate(0, -playerRadius - 6);
+    ctx.fillText(label, 0, 0);
+    ctx.restore();
+
+    ctx.restore();
+  });
+
+  // Gun
+  const game = room.roomState.game || {};
+  const targetPos =
+    (game.currentTargetId && positions[game.currentTargetId]) || null;
+
+  const gunBaseR = tableRadius * 0.2;
+  const gunLength = tableRadius * 0.7;
+  const barrelWidth = tableRadius * 0.09;
+
+  // Determine gun angle
+  let gunAngle = -Math.PI / 2;
+  if (targetPos) {
+    gunAngle = Math.atan2(targetPos.y, targetPos.x);
+  }
+
+  // Barrel spin effect (simple rotation)
+  spinAngle += 0.06;
+
+  ctx.save();
+  ctx.rotate(gunAngle);
+
+  // Gun body
+  ctx.fillStyle = "#333";
+  ctx.strokeStyle = "#111";
+  ctx.lineWidth = 4;
+
+  // Barrel
+  ctx.beginPath();
+  ctx.roundRect(
+    gunBaseR,
+    -barrelWidth / 2,
+    gunLength,
+    barrelWidth,
+    barrelWidth / 2
+  );
+  ctx.fill();
+  ctx.stroke();
+
+  // Cylinder
+  const cylR = gunBaseR * 0.9;
+  ctx.save();
+  ctx.translate(gunBaseR, 0);
+  ctx.beginPath();
+  ctx.arc(0, 0, cylR, 0, Math.PI * 2);
+  ctx.fillStyle = "#555";
+  ctx.fill();
+  ctx.strokeStyle = "#222";
+  ctx.stroke();
+
+  // Chambers
+  const chamberR = cylR * 0.2;
+  const chamberDist = cylR * 0.6;
+  const chamberCount = 6;
+  for (let i = 0; i < chamberCount; i++) {
+    const a = spinAngle + (i * Math.PI * 2) / chamberCount;
+    const cx2 = Math.cos(a) * chamberDist;
+    const cy2 = Math.sin(a) * chamberDist;
+    ctx.beginPath();
+    ctx.arc(cx2, cy2, chamberR, 0, Math.PI * 2);
+    ctx.fillStyle = "#222";
+    ctx.fill();
+  }
+
+  ctx.restore(); // cylinder
+  ctx.restore(); // gun
+
+  ctx.restore(); // table space -> screen
+
+  // HUD: timer + bullets info
+  drawHUD();
+}
+
+function drawHUD() {
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  const game = room.roomState.game || {};
+
+  ctx.save();
+  ctx.font = "16px system-ui, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+
+  const now = Date.now();
+  let remaining = 0;
+  if (game.roundStartedAt) {
+    remaining = Math.max(
+      0,
+      Math.ceil((ROUND_DURATION_MS - (now - game.roundStartedAt)) / 1000)
+    );
+  }
+
+  const isInGame =
+    room.roomState.players && room.roomState.players[room.clientId];
+
+  const bullets = game.barrelBullets || 1;
+  const chance = bullets / BARREL_SIZE;
+
+  ctx.fillStyle = "#eee";
+  let y = 10;
+  ctx.fillText(`Time: ${remaining}s`, 10, y);
+  y += 20;
+  ctx.fillText(
+    `Bullet chance: ${bullets}/${BARREL_SIZE} (${(chance * 100).toFixed(0)}%)`,
+    10,
+    y
+  );
+  y += 20;
+
+  const myPresence = room.presence[room.clientId] || {};
+  let status = isInGame ? (myPresence.alive === false ? "DEAD" : "ALIVE") : "SPECTATING";
+  ctx.fillStyle = myPresence.alive === false ? "#f94144" : "#06d6a0";
+  ctx.fillText(`Status: ${status}`, 10, y);
+
+  ctx.restore();
+}
+
+function startRenderLoop() {
+  function loop(now) {
+    const dt = now - lastFrameTime;
+    lastFrameTime = now;
+
+    draw(dt);
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+}
+
+initMultiplayer().catch((err) => {
+  console.error("Failed to init game", err);
+});
