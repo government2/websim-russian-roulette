@@ -301,6 +301,7 @@ function ensureGameRound() {
         lastShotAt: Date.now(),
         lastResult: null, // {targetId, hit: bool}
         currentTargetId: null,
+        shotScheduledAt: null,
       },
     });
 
@@ -314,7 +315,7 @@ function ensureGameRound() {
   }
 }
 
-// Host loop to manage shots and revive handling
+–// Host loop to manage shots and revive handling
 function startHostLoop() {
   // Handle revive requests
   room.subscribePresenceUpdateRequests((updateRequest, fromClientId) => {
@@ -334,6 +335,7 @@ function startHostLoop() {
     const game = room.roomState.game;
     if (!game) {
       ensureGameRound();
+      setTimeout(hostTick, 200);
       return;
     }
 
@@ -345,8 +347,14 @@ function startHostLoop() {
       return;
     }
 
-    if (now - game.lastShotAt >= SHOT_INTERVAL_MS) {
-      performShot();
+    // If no shot is currently scheduled and enough time has passed, schedule spin/aim
+    if (!game.shotScheduledAt && now - game.lastShotAt >= SHOT_INTERVAL_MS) {
+      scheduleShot();
+    }
+
+    // If a shot is scheduled and 3 seconds have passed, resolve the shot (fire)
+    if (game.shotScheduledAt && now - game.shotScheduledAt >= 3000 && game.currentTargetId) {
+      resolveShot();
     }
 
     setTimeout(hostTick, 200);
@@ -355,7 +363,8 @@ function startHostLoop() {
   hostTick();
 }
 
-function performShot() {
+// Choose a target and start the "spin" delay before firing
+function scheduleShot() {
   const game = room.roomState.game || {};
   const players = room.roomState.players || {};
   const presences = room.presence || {};
@@ -365,14 +374,16 @@ function performShot() {
     return p && p.joined && p.alive !== false;
   });
 
+  const now = Date.now();
+
   if (alivePlayerIds.length === 0) {
-    // Nothing to do
     room.updateRoomState({
       game: {
         ...game,
-        lastShotAt: Date.now(),
+        shotScheduledAt: null,
         currentTargetId: null,
         lastResult: null,
+        lastShotAt: now,
       },
     });
     return;
@@ -380,6 +391,39 @@ function performShot() {
 
   const targetId =
     alivePlayerIds[Math.floor(Math.random() * alivePlayerIds.length)];
+
+  room.updateRoomState({
+    game: {
+      ...game,
+      currentTargetId: targetId,
+      shotScheduledAt: now,
+      // keep lastShotAt as the time of the previous completed shot
+      lastResult: null,
+    },
+  });
+}
+
+// After the 3 second delay, actually fire and resolve hit/miss
+function resolveShot() {
+  const game = room.roomState.game || {};
+  const players = room.roomState.players || {};
+  const presences = room.presence || {};
+
+  const targetId = game.currentTargetId;
+  const now = Date.now();
+
+  if (!targetId || !players[targetId]) {
+    room.updateRoomState({
+      game: {
+        ...game,
+        shotScheduledAt: null,
+        currentTargetId: null,
+        lastResult: null,
+        lastShotAt: now,
+      },
+    });
+    return;
+  }
 
   // Determine if gun fires a bullet
   let barrelBullets = game.barrelBullets || 1;
@@ -396,15 +440,17 @@ function performShot() {
 
   room.updateRoomState({
     game: {
+      ...game,
       roundStartedAt: game.roundStartedAt,
       shotIndex: (game.shotIndex || 0) + 1,
       barrelBullets: Math.min(barrelBullets + 1, BARREL_SIZE),
-      lastShotAt: Date.now(),
+      lastShotAt: now,
       currentTargetId: targetId,
       lastResult: {
         targetId,
         hit,
       },
+      shotScheduledAt: null,
     },
   });
 }
@@ -559,6 +605,7 @@ function draw() {
 
   // HUD: timer + bullets info
   drawHUD();
+  drawPlayerList();
 }
 
 function drawHUD() {
@@ -601,6 +648,45 @@ function drawHUD() {
   let status = isInGame ? (myPresence.alive === false ? "DEAD" : "ALIVE") : "SPECTATING";
   ctx.fillStyle = myPresence.alive === false ? "#f94144" : "#06d6a0";
   ctx.fillText(`Status: ${status}`, 10, y);
+
+  ctx.restore();
+}
+
+function drawPlayerList() {
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  const players = room.roomState.players || {};
+  const presences = room.presence || {};
+  const peers = room.peers || {};
+
+  const seatEntries = Object.entries(players).sort(
+    (a, b) => a[1].seatIndex - b[1].seatIndex
+  );
+
+  ctx.save();
+  ctx.font = "14px system-ui, sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+
+  const marginRight = 12;
+  const panelWidth = 160;
+  const x = w - panelWidth - marginRight;
+  let y = 10;
+
+  ctx.fillStyle = "#eee";
+  ctx.fillText("Players", x, y);
+  y += 20;
+
+  seatEntries.forEach(([clientId]) => {
+    const peer = peers[clientId] || {};
+    const presence = presences[clientId] || {};
+    const name = peer.username || clientId;
+    const alive = presence.alive !== false;
+
+    ctx.fillStyle = alive ? "#06d6a0" : "#f94144";
+    ctx.fillText(`${name} - ${alive ? "Alive" : "Dead"}`, x, y);
+    y += 18;
+  });
 
   ctx.restore();
 }
